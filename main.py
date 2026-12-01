@@ -24,6 +24,7 @@ import hashlib
 import os
 import shutil
 import sys
+import zlib
 
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 MAX_BYTES = 1048576  # 1 MiB, the competition's cap
@@ -45,6 +46,44 @@ def png_dimensions(data):
     return width, height
 
 
+def validate_png_structure(data):
+    """Walk the whole PNG chunk stream and verify it is structurally
+    complete: every chunk's CRC must match, at least one IDAT chunk must
+    carry image data, and the file must end with a zero-length IEND chunk.
+    A file that only has a plausible magic + IHDR (truncated, corrupted,
+    or with a bad CRC) is rejected instead of being copied blindly."""
+    pos = 8  # skip the 8-byte PNG signature
+    saw_idat = False
+    saw_iend = False
+    while pos < len(data):
+        if pos + 8 > len(data):
+            return "PNG chunk header is truncated"
+        length = int.from_bytes(data[pos:pos + 4], "big")
+        ctype = data[pos + 4:pos + 8]
+        end = pos + 12 + length
+        if end > len(data):
+            return f"PNG chunk {ctype.decode('latin1')} is truncated"
+        stored_crc = int.from_bytes(data[end - 4:end], "big")
+        actual_crc = zlib.crc32(ctype + data[pos + 8:end - 4]) & 0xFFFFFFFF
+        if stored_crc != actual_crc:
+            return f"PNG chunk {ctype.decode('latin1')} fails its CRC check"
+        if ctype == b"IDAT":
+            saw_idat = True
+        if ctype == b"IEND":
+            if length != 0:
+                return "PNG IEND chunk must be empty"
+            saw_iend = True
+            if end != len(data):
+                return "trailing data after the PNG IEND chunk"
+            break
+        pos = end
+    if not saw_idat:
+        return "PNG has no IDAT image data"
+    if not saw_iend:
+        return "PNG has no IEND terminator (file is truncated)"
+    return None
+
+
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
     src = os.path.join(here, "entry.png")
@@ -63,6 +102,12 @@ def main():
     dims = png_dimensions(data)
     if dims is None:
         return fail("entry.png has no readable PNG header")
+    # A plausible header is not enough: verify the whole chunk stream
+    # (CRCs, image data present, clean IEND terminator) so a truncated
+    # or corrupted file is rejected instead of being copied blindly.
+    structural_error = validate_png_structure(data)
+    if structural_error is not None:
+        return fail(f"entry.png is not a complete PNG: {structural_error}")
     width, height = dims
     if width > MAX_DIM or height > MAX_DIM:
         return fail(f"entry.png is {width}x{height}, over the 1024x1024 cap")
